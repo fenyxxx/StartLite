@@ -19,7 +19,7 @@ impl RegistryStore {
         let uninstall = format!("\"{setup_exe}\" /uninstall");
         let result = (|| {
             set_sz(key, w!("DisplayName"), "StartLite")?;
-            set_sz(key, w!("DisplayVersion"), "0.2.2")?;
+            set_sz(key, w!("DisplayVersion"), "0.2.3")?;
             set_sz(key, w!("Publisher"), "StartLite")?;
             set_sz(key, w!("InstallLocation"), install_dir)?;
             set_sz(key, w!("DisplayIcon"), app_exe)?;

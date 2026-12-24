@@ -37,6 +37,7 @@ use crate::preview_card::{
     WM_STARTLITE_PREVIEW_CLOSE, WM_STARTLITE_PREVIEW_FOCUS, WM_STARTLITE_PREVIEW_LEAVE,
 };
 use crate::window_picker::WindowPicker;
+use crate::tray_layout::TrayLayout;
 use crate::window_preview::WindowPreview;
 const CLASS_NAME: PCWSTR = w!("StartLiteTaskbarWindow");
 const APPBAR_CALLBACK: u32 = WM_APP + 50;
@@ -73,6 +74,10 @@ struct TaskbarState {
     bar_color: u32,
     preview: WindowPreview,
     preview_button: Option<usize>,
+    tray_width: i32,
+    separator_x: i32,
+    splitter_drag: bool,
+    screen_width: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,6 +128,10 @@ impl TaskbarWindow {
             bar_color: MenuTheme::system().background,
             preview: WindowPreview::new(),
             preview_button: None,
+            tray_width: TrayLayout::load().unwrap_or(0),
+            separator_x: 0,
+            splitter_drag: false,
+            screen_width: width,
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -221,12 +230,16 @@ unsafe extern "system" fn taskbar_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(state) = state_mut(hwnd) {
-                let next = hit_test(state, x, y);
-                if next != state.hover {
-                    state.hover = next;
-                    update_tip(hwnd, state);
-                    schedule_preview(hwnd, state);
-                    let _ = InvalidateRect(hwnd, None, false);
+                if state.splitter_drag {
+                    resize_tray(hwnd, x);
+                } else {
+                    let next = hit_test(state, x, y);
+                    if next != state.hover {
+                        state.hover = next;
+                        update_tip(hwnd, state);
+                        schedule_preview(hwnd, state);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
@@ -251,17 +264,40 @@ unsafe extern "system" fn taskbar_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            begin_start_press(hwnd, x, y);
+            if splitter_hit(hwnd, x) {
+                if let Some(state) = state_mut(hwnd) {
+                    state.splitter_drag = true;
+                }
+                let _ = SetCapture(hwnd);
+            } else {
+                begin_start_press(hwnd, x, y);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if finish_start_press(hwnd, x, y) {
+            if finish_splitter_drag(hwnd) {
+                LRESULT(0)
+            } else if finish_start_press(hwnd, x, y) {
                 LRESULT(0)
             } else {
                 activate(hwnd, x, y);
                 LRESULT(0)
+            }
+        }
+        0x0020 => {
+            let x = cursor_client_x(hwnd);
+            if splitter_hit(hwnd, x) || splitter_dragging(hwnd) {
+                if let Ok(cursor) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_SIZEWE,
+                ) {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(cursor);
+                }
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, message, wparam, lparam)
             }
         }
         WM_RBUTTONUP => {
@@ -309,24 +345,42 @@ unsafe extern "system" fn taskbar_proc(
 }
 
 unsafe fn fit_beside_tray(hwnd: HWND) {
-    let Some(area) = ShellTaskbar::show_tray_only() else {
+    let Some(metrics) = ShellTaskbar::tray_metrics() else {
+        return;
+    };
+    let screen = GetSystemMetrics(SM_CXSCREEN).max(1);
+    let natural = (screen - metrics.left).max(1);
+    let requested = state_mut(hwnd)
+        .map(|state| {
+            if state.tray_width > 0 {
+                state.tray_width
+            } else {
+                natural
+            }
+        })
+        .unwrap_or(natural);
+    let place = TrayLayout::place(screen, metrics.left, requested);
+    let Some(area) = ShellTaskbar::clip_from(place.clip_left) else {
         return;
     };
     if let Some(state) = state_mut(hwnd) {
         state.height = area.height.max(1);
+        state.screen_width = screen;
+        state.tray_width = place.tray_width;
+        state.separator_x = place.separator_x.min(place.bar_width);
     }
     if let Some(color) = sample_tray_color() {
         if let Some(state) = state_mut(hwnd) {
             state.bar_color = color;
         }
     }
-    let _ = MoveWindow(hwnd, 0, area.top, area.left.max(1), area.height.max(1), true);
+    let _ = MoveWindow(hwnd, 0, area.top, place.bar_width.max(1), area.height.max(1), true);
     let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
         0,
         area.top,
-        area.left.max(1),
+        place.bar_width.max(1),
         area.height.max(1),
         windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
     );
@@ -717,6 +771,7 @@ unsafe fn paint(hwnd: HWND) {
     fill(memory, &rect, state.bar_color);
     paint_start(memory, state, &rect);
     paint_buttons(memory, state, &rect);
+    paint_splitter(memory, state, &rect);
     let top = RECT {
         left: 0,
         top: 0,
@@ -773,7 +828,7 @@ unsafe fn paint_start(hdc: HDC, state: &TaskbarState, rect: &RECT) {
 unsafe fn paint_buttons(hdc: HDC, state: &mut TaskbarState, rect: &RECT) {
     let start = px(BASE_START, state.scale);
     let button_width = px(BASE_BUTTON, state.scale);
-    let limit = rect.right - px(8, state.scale);
+    let limit = button_limit(state, rect);
     for (index, button) in state.buttons.iter().enumerate() {
         let left = start + index as i32 * button_width;
         if left + button_width > limit {
@@ -899,8 +954,20 @@ unsafe fn activate(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+fn button_limit(state: &TaskbarState, rect: &RECT) -> i32 {
+    let separator = if state.separator_x > 0 {
+        state.separator_x
+    } else {
+        rect.right
+    };
+    (separator - px(10, state.scale)).min(rect.right - px(8, state.scale))
+}
+
 fn hit_test(state: &TaskbarState, x: i32, y: i32) -> Hover {
     let _ = y;
+    if state.separator_x > 0 && x >= state.separator_x - px(8, state.scale) {
+        return Hover::None;
+    }
     if x >= px(6, state.scale) && x <= px(BASE_START, state.scale) {
         return Hover::Start;
     }
@@ -910,11 +977,87 @@ fn hit_test(state: &TaskbarState, x: i32, y: i32) -> Hover {
         return Hover::None;
     }
     let index = ((x - start) / button_width) as usize;
-    if index < state.buttons.len() {
-        Hover::Button(index)
+    let left = start + index as i32 * button_width;
+    if index < state.buttons.len() && left + button_width <= state.separator_x.max(left + button_width) {
+        if state.separator_x > 0 && left + button_width > state.separator_x - px(10, state.scale) {
+            Hover::None
+        } else {
+            Hover::Button(index)
+        }
     } else {
         Hover::None
     }
+}
+
+unsafe fn paint_splitter(hdc: HDC, state: &TaskbarState, rect: &RECT) {
+    if state.separator_x <= 0 {
+        return;
+    }
+    let x = (state.separator_x - px(3, state.scale)).clamp(0, rect.right - 1);
+    let line = RECT {
+        left: x,
+        top: px(10, state.scale),
+        right: x + px(2, state.scale).max(2),
+        bottom: rect.bottom - px(10, state.scale),
+    };
+    fill(hdc, &line, state.theme.border);
+    let grip = RECT {
+        left: x - px(2, state.scale),
+        top: rect.bottom / 2 - px(8, state.scale),
+        right: x + px(4, state.scale),
+        bottom: rect.bottom / 2 + px(8, state.scale),
+    };
+    fill(hdc, &grip, state.theme.muted);
+}
+
+unsafe fn splitter_hit(hwnd: HWND, x: i32) -> bool {
+    let Some(state) = state_mut(hwnd) else {
+        return false;
+    };
+    if state.separator_x <= 0 {
+        return false;
+    }
+    let mut rect = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rect);
+    let grip = px(12, state.scale);
+    x >= state.separator_x - grip && x <= state.separator_x + grip && x < rect.right
+}
+
+unsafe fn splitter_dragging(hwnd: HWND) -> bool {
+    state_mut(hwnd)
+        .map(|state| state.splitter_drag)
+        .unwrap_or(false)
+}
+
+unsafe fn cursor_client_x(hwnd: HWND) -> i32 {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut point);
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rect);
+    point.x - rect.left
+}
+
+unsafe fn resize_tray(hwnd: HWND, _x: i32) {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut point);
+    if let Some(state) = state_mut(hwnd) {
+        state.tray_width = (state.screen_width - point.x).max(1);
+    }
+    fit_beside_tray(hwnd);
+}
+
+unsafe fn finish_splitter_drag(hwnd: HWND) -> bool {
+    let Some(state) = state_mut(hwnd) else {
+        return false;
+    };
+    if !state.splitter_drag {
+        return false;
+    }
+    state.splitter_drag = false;
+    let width = state.tray_width;
+    let _ = ReleaseCapture();
+    TrayLayout::save(width);
+    true
 }
 
 unsafe fn fill(hdc: HDC, rect: &RECT, color: u32) {

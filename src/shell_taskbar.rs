@@ -32,6 +32,31 @@ impl ShellTaskbar {
         clip_to_tray()
     }
 
+    pub fn clip_from(left: i32) -> Option<TrayArea> {
+        set_visible(true);
+        set_system_start_visible(false);
+        clip_shell(left)
+    }
+
+    pub fn tray_metrics() -> Option<TrayArea> {
+        unsafe {
+            let shell = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+            let tray = FindWindowExW(shell, None, w!("TrayNotifyWnd"), None).ok()?;
+            let mut shell_rect = RECT::default();
+            let mut tray_rect = RECT::default();
+            let _ = GetWindowRect(shell, &mut shell_rect);
+            let _ = GetWindowRect(tray, &mut tray_rect);
+            if tray_rect.right <= tray_rect.left {
+                return None;
+            }
+            Some(TrayArea {
+                left: tray_rect.left,
+                top: shell_rect.top,
+                height: shell_rect.bottom - shell_rect.top,
+            })
+        }
+    }
+
     pub fn is_visible() -> bool {
         unsafe {
             FindWindowW(w!("Shell_TrayWnd"), None)
@@ -42,25 +67,25 @@ impl ShellTaskbar {
 }
 
 fn clip_to_tray() -> Option<TrayArea> {
+    let metrics = ShellTaskbar::tray_metrics()?;
+    clip_shell(metrics.left)
+}
+
+fn clip_shell(left: i32) -> Option<TrayArea> {
     unsafe {
         let shell = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        let tray = FindWindowExW(shell, None, w!("TrayNotifyWnd"), None).ok()?;
         let mut shell_rect = RECT::default();
-        let mut tray_rect = RECT::default();
         let _ = GetWindowRect(shell, &mut shell_rect);
-        let _ = GetWindowRect(tray, &mut tray_rect);
-        if tray_rect.right <= tray_rect.left {
-            return None;
-        }
+        let clip_left = left.clamp(shell_rect.left, shell_rect.right - 1);
         let region = CreateRectRgn(
-            tray_rect.left - shell_rect.left,
+            clip_left - shell_rect.left,
             0,
             shell_rect.right - shell_rect.left,
             shell_rect.bottom - shell_rect.top,
         );
         let _ = SetWindowRgn(shell, region, true);
         Some(TrayArea {
-            left: tray_rect.left,
+            left: clip_left,
             top: shell_rect.top,
             height: shell_rect.bottom - shell_rect.top,
         })
