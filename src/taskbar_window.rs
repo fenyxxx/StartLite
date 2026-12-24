@@ -37,6 +37,7 @@ use crate::preview_card::{
     WM_STARTLITE_PREVIEW_CLOSE, WM_STARTLITE_PREVIEW_FOCUS, WM_STARTLITE_PREVIEW_LEAVE,
 };
 use crate::window_picker::WindowPicker;
+use crate::tray_icons::TrayIcons;
 use crate::tray_layout::TrayLayout;
 use crate::window_preview::WindowPreview;
 const CLASS_NAME: PCWSTR = w!("StartLiteTaskbarWindow");
@@ -78,6 +79,7 @@ struct TaskbarState {
     separator_x: i32,
     splitter_drag: bool,
     screen_width: i32,
+    tray_icons: TrayIcons,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,7 @@ impl TaskbarWindow {
             separator_x: 0,
             splitter_drag: false,
             screen_width: width,
+            tray_icons: TrayIcons::begin(px(32, scale)),
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -350,14 +353,24 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
     };
     let screen = GetSystemMetrics(SM_CXSCREEN).max(1);
     let natural = (screen - metrics.left).max(1);
+    if let Some(state) = state_mut(hwnd) {
+        if state.tray_icons.base_width() == 0 {
+            state.tray_icons.set_base_width(natural);
+        }
+        let desired = if state.tray_width > 0 {
+            state.tray_width
+        } else {
+            state.tray_icons.base_width().max(natural)
+        };
+        let count = state.tray_icons.fit_count(desired);
+        state.tray_icons.apply(count);
+    }
+    let Some(metrics) = ShellTaskbar::tray_metrics() else {
+        return;
+    };
+    let natural = (screen - metrics.left).max(1);
     let requested = state_mut(hwnd)
-        .map(|state| {
-            if state.tray_width > 0 {
-                state.tray_width
-            } else {
-                natural
-            }
-        })
+        .map(|state| state.tray_width.max(natural))
         .unwrap_or(natural);
     let place = TrayLayout::place(screen, metrics.left, requested);
     let Some(area) = ShellTaskbar::clip_from(place.clip_left) else {
@@ -993,21 +1006,14 @@ unsafe fn paint_splitter(hdc: HDC, state: &TaskbarState, rect: &RECT) {
     if state.separator_x <= 0 {
         return;
     }
-    let x = (state.separator_x - px(3, state.scale)).clamp(0, rect.right - 1);
+    let x = (state.separator_x - px(8, state.scale)).clamp(0, rect.right - 1);
     let line = RECT {
         left: x,
-        top: px(10, state.scale),
-        right: x + px(2, state.scale).max(2),
-        bottom: rect.bottom - px(10, state.scale),
+        top: px(16, state.scale),
+        right: x + 1,
+        bottom: rect.bottom - px(16, state.scale),
     };
     fill(hdc, &line, state.theme.border);
-    let grip = RECT {
-        left: x - px(2, state.scale),
-        top: rect.bottom / 2 - px(8, state.scale),
-        right: x + px(4, state.scale),
-        bottom: rect.bottom / 2 + px(8, state.scale),
-    };
-    fill(hdc, &grip, state.theme.muted);
 }
 
 unsafe fn splitter_hit(hwnd: HWND, x: i32) -> bool {

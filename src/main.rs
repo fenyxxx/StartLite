@@ -21,6 +21,7 @@ mod taskbar_pins;
 mod taskbar_tip;
 mod taskbar_window;
 mod tray_app;
+mod tray_icons;
 mod tray_layout;
 mod win_key_hook;
 mod window_picker;

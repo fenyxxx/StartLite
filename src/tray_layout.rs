@@ -56,7 +56,7 @@ impl TrayLayout {
     pub fn clamp(width: i32, screen: i32, natural: i32) -> i32 {
         let natural = natural.max(1);
         let min = 240.min(natural).max(180);
-        let max = (natural + 320).min((screen - 360).max(natural)).max(natural);
+        let max = (screen - 360).max(natural);
         width.clamp(min, max)
     }
 
@@ -65,21 +65,11 @@ impl TrayLayout {
         let natural_left = natural_left.clamp(1, screen - 1);
         let natural = screen - natural_left;
         let tray_width = Self::clamp(tray_width, screen, natural);
-        if tray_width <= natural {
-            let clip_left = (screen - tray_width).max(1);
-            TrayPlace {
-                clip_left,
-                bar_width: clip_left,
-                separator_x: clip_left,
-                tray_width,
-            }
-        } else {
-            TrayPlace {
-                clip_left: natural_left,
-                bar_width: natural_left,
-                separator_x: (screen - tray_width).clamp(1, natural_left),
-                tray_width,
-            }
+        TrayPlace {
+            clip_left: natural_left,
+            bar_width: natural_left,
+            separator_x: natural_left,
+            tray_width,
         }
     }
 }
