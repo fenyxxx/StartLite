@@ -69,6 +69,8 @@ unsafe fn read_app(hwnd: HWND) -> Option<RunningApp> {
     }
     let class_name = class_name(hwnd);
     if class_name.starts_with("StartLite")
+        || class_name.starts_with("$$$")
+        || class_name.contains("UAP Dummy")
         || class_name == "Shell_TrayWnd"
         || class_name == "Progman"
         || class_name == "Dwm"
@@ -79,16 +81,16 @@ unsafe fn read_app(hwnd: HWND) -> Option<RunningApp> {
     if title.is_empty() {
         return None;
     }
+    let path = process_path(hwnd).unwrap_or_default();
+    if path.as_os_str().is_empty() {
+        return None;
+    }
     let mut rect = RECT::default();
     let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
     if !iconic && (rect.right - rect.left < 40 || rect.bottom - rect.top < 40) {
         return None;
     }
-    Some(RunningApp {
-        hwnd,
-        title,
-        path: process_path(hwnd).unwrap_or_default(),
-    })
+    Some(RunningApp { hwnd, title, path })
 }
 
 unsafe fn is_cloaked(hwnd: HWND) -> bool {
