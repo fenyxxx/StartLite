@@ -3,6 +3,7 @@
 mod autostart;
 mod button_window;
 mod file_search;
+mod popup_place;
 mod power_action;
 mod menu_theme;
 mod program_catalog;

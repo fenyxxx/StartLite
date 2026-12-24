@@ -1,9 +1,11 @@
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
-    MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu, MF_STRING,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
+
+use crate::popup_place::PopupPlace;
 
 const CMD_PIN: usize = 3201;
 const CMD_UNPIN: usize = 3202;
@@ -28,18 +30,13 @@ impl StartMenuItemMenu {
             } else {
                 let _ = AppendMenuW(menu, MF_STRING, CMD_PIN, w!("Закрепить на панели задач"));
             }
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
+            let place = PopupPlace::at_cursor();
+            let mut flags = TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD;
+            if place.bottom_align {
+                flags |= TPM_BOTTOMALIGN;
+            }
             let _ = SetForegroundWindow(owner);
-            let command = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                point.x,
-                point.y,
-                0,
-                owner,
-                None,
-            );
+            let command = TrackPopupMenu(menu, flags, place.x, place.y, 0, owner, None);
             let _ = DestroyMenu(menu);
             match command.0 as usize {
                 CMD_PIN => ItemCommand::Pin,
