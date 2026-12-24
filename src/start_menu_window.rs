@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ESCAPE, VK_RETURN,
+    SetFocus, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,11 +26,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::file_search::FileSearch;
 use crate::menu_animation::MenuAnimation;
 use crate::menu_theme::MenuTheme;
 use crate::power_action::PowerAction;
 use crate::shell_icon::{draw_icon, IconCache};
+use crate::start_menu_item_menu::{ItemCommand, StartMenuItemMenu};
 use crate::start_menu_model::{MenuPlace, MenuProgram, StartMenuModel};
+use crate::taskbar_pins::TaskbarPins;
 
 const CLASS_NAME: PCWSTR = w!("StartLiteMenuWindow");
 const SEARCH_ID: i32 = 1001;
@@ -85,12 +89,14 @@ struct MenuState {
     icons: IconCache,
     left_items: Vec<MenuProgram>,
     program_items: Vec<MenuProgram>,
+    files: FileSearch,
     hover: Hit,
     mode: MenuMode,
     scroll: i32,
     old_search_proc: isize,
     start_press_active: bool,
     suppress_start_open: bool,
+    popup_open: bool,
     animation: MenuAnimation,
 }
 
@@ -195,8 +201,10 @@ impl StartMenuWindow {
                 state.layout = Layout::measure();
                 state.left_items = state.model.left_programs.clone();
                 state.program_items.clear();
+                state.files = FileSearch::load();
                 state.icons.clear();
                 state.hover = Hit::None;
+                state.popup_open = false;
                 state.mode = MenuMode::Home;
                 state.scroll = 0;
                 recreate_fonts(state);
@@ -381,6 +389,16 @@ unsafe extern "system" fn menu_proc(
             activate_hit(hwnd, x, y);
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            pin_from_menu(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            handle_menu_key(hwnd, wparam.0 as u32);
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == 0 {
@@ -417,6 +435,9 @@ unsafe extern "system" fn menu_proc(
                 let foreground = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
                 if foreground != hwnd {
                     if let Some(state) = state_mut(hwnd) {
+                        if state.popup_open {
+                            return LRESULT(0);
+                        }
                         if state.start_press_active {
                             state.suppress_start_open = true;
                         }
@@ -475,12 +496,14 @@ unsafe fn create_controls(hwnd: HWND) -> Result<(), String> {
         icons: IconCache::new(),
         left_items,
         program_items: Vec::new(),
+        files: FileSearch::load(),
         hover: Hit::None,
         mode: MenuMode::Home,
         scroll: 0,
         old_search_proc,
         start_press_active: false,
         suppress_start_open: false,
+        popup_open: false,
         animation: MenuAnimation::idle(),
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -1133,6 +1156,149 @@ fn catalog_programs(state: &MenuState) -> Vec<MenuProgram> {
         .collect()
 }
 
+unsafe fn pin_from_menu(hwnd: HWND, x: i32, y: i32) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    let item = match hit_test(hwnd, state, x, y) {
+        Hit::Left(index) => state.left_items.get(index).cloned(),
+        Hit::Program(index) => state.program_items.get(index).cloned(),
+        _ => None,
+    };
+    let Some(item) = item else {
+        return;
+    };
+    let target = TaskbarPins::resolve_target(&item.path);
+    let pinned = TaskbarPins::is_pinned(&target);
+    state.popup_open = true;
+    let command = StartMenuItemMenu::show(hwnd, pinned);
+    if let Some(state) = state_mut(hwnd) {
+        state.popup_open = false;
+    }
+    match command {
+        ItemCommand::Pin => {
+            let _ = TaskbarPins::pin(&item.title, &target);
+        }
+        ItemCommand::Unpin => {
+            let _ = TaskbarPins::unpin(&target);
+        }
+        ItemCommand::None => {}
+    }
+    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(state_search(hwnd));
+}
+
+unsafe fn state_search(hwnd: HWND) -> HWND {
+    state_mut(hwnd)
+        .map(|state| state.search)
+        .unwrap_or_default()
+}
+
+unsafe fn handle_menu_key(hwnd: HWND, key: u32) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    let previous = state.hover;
+    if state.mode == MenuMode::AllPrograms {
+        let count = state.program_items.len();
+        if count == 0 {
+            return;
+        }
+        let current = match state.hover {
+            Hit::Program(index) => index,
+            _ => 0,
+        };
+        let next = if key == VK_DOWN.0 as u32 {
+            (current + 1).min(count - 1)
+        } else if key == VK_UP.0 as u32 {
+            current.saturating_sub(1)
+        } else {
+            current
+        };
+        state.hover = Hit::Program(next);
+        ensure_program_visible(state, next);
+    } else if key == VK_RIGHT.0 as u32 {
+        state.hover = Hit::Place(0);
+    } else if key == VK_LEFT.0 as u32 {
+        state.hover = Hit::Left(0);
+    } else {
+        let places = matches!(state.hover, Hit::Place(_));
+        if places {
+            let count = state.model.places.len();
+            let current = match state.hover {
+                Hit::Place(index) => index,
+                _ => 0,
+            };
+            let next = if key == VK_DOWN.0 as u32 {
+                (current + 1).min(count.saturating_sub(1))
+            } else if key == VK_UP.0 as u32 {
+                current.saturating_sub(1)
+            } else {
+                current
+            };
+            state.hover = Hit::Place(next);
+        } else {
+            let count = state.left_items.len();
+            if count == 0 {
+                return;
+            }
+            let current = match state.hover {
+                Hit::Left(index) => index,
+                _ => 0,
+            };
+            let next = if key == VK_DOWN.0 as u32 {
+                (current + 1).min(count - 1)
+            } else if key == VK_UP.0 as u32 {
+                current.saturating_sub(1)
+            } else {
+                current
+            };
+            state.hover = Hit::Left(next);
+        }
+    }
+    invalidate_hit(hwnd, state, previous);
+    invalidate_hit(hwnd, state, state.hover);
+}
+
+unsafe fn ensure_program_visible(state: &mut MenuState, index: usize) {
+    let visible = program_visible_count(state).max(1);
+    let first = (state.scroll / state.layout.item).max(0) as usize;
+    if index < first {
+        state.scroll = index as i32 * state.layout.item;
+    } else if index >= first + visible {
+        state.scroll = (index + 1 - visible) as i32 * state.layout.item;
+    }
+}
+
+unsafe fn activate_selection(hwnd: HWND) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    let item = match state.hover {
+        Hit::Left(index) => state.left_items.get(index),
+        Hit::Program(index) => state.program_items.get(index),
+        _ => None,
+    }
+    .or_else(|| {
+        if state.mode == MenuMode::AllPrograms {
+            state.program_items.first()
+        } else {
+            state.left_items.first()
+        }
+    });
+    if let Some(item) = item {
+        let path = item.path.clone();
+        begin_close_animation(hwnd);
+        launch_path(&path);
+        return;
+    }
+    if let Hit::Place(index) = state.hover {
+        if let Some(place) = state.model.places.get(index).cloned() {
+            begin_close_animation(hwnd);
+            launch_place(&place);
+        }
+    }
+}
+
 unsafe fn apply_search(hwnd: HWND) {
     let Some(state) = state_mut(hwnd) else {
         return;
@@ -1147,6 +1313,17 @@ unsafe fn apply_search(hwnd: HWND) {
     } else {
         state.mode = MenuMode::AllPrograms;
         state.program_items = state.model.search(&query);
+        for file in state.files.search(&query) {
+            state.program_items.push(MenuProgram {
+                title: file.title,
+                path: file.path,
+            });
+        }
+        state.hover = if state.program_items.is_empty() {
+            Hit::None
+        } else {
+            Hit::Program(0)
+        };
     }
     let _ = InvalidateRect(hwnd, None, false);
 }
@@ -1174,18 +1351,12 @@ unsafe extern "system" fn search_proc(
             return LRESULT(0);
         }
         if wparam.0 == VK_RETURN.0 as usize {
-            if let Some(state) = state_mut(parent) {
-                let item = if state.mode == MenuMode::AllPrograms {
-                    state.program_items.first()
-                } else {
-                    state.left_items.first()
-                };
-                if let Some(item) = item {
-                    let path = item.path.clone();
-                    begin_close_animation(parent);
-                    launch_path(&path);
-                }
-            }
+            activate_selection(parent);
+            return LRESULT(0);
+        }
+        let key = wparam.0 as u16;
+        if key == VK_UP.0 || key == VK_DOWN.0 || key == VK_LEFT.0 || key == VK_RIGHT.0 {
+            handle_menu_key(parent, key as u32);
             return LRESULT(0);
         }
     }

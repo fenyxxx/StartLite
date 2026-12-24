@@ -22,13 +22,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use crate::button_window::ButtonWindow;
 use crate::menu_theme::MenuTheme;
 use crate::running_apps::RunningApps;
 use crate::shell_icon::{draw_icon, IconCache};
 use crate::shell_taskbar::ShellTaskbar;
 use crate::start_menu_window::{launch_path, WM_STARTLITE_START_CANCEL, WM_STARTLITE_START_DOWN};
 use crate::taskbar_button::TaskbarButton;
+use crate::taskbar_button_menu::{ButtonCommand, TaskbarButtonMenu};
 use crate::taskbar_pins::TaskbarPins;
+use crate::taskbar_tip::TaskbarTip;
+use crate::window_picker::WindowPicker;
 const CLASS_NAME: PCWSTR = w!("StartLiteTaskbarWindow");
 const APPBAR_CALLBACK: u32 = WM_APP + 50;
 pub const WM_STARTLITE_TASKBAR_MENU: u32 = WM_APP + 60;
@@ -43,6 +47,7 @@ const BASE_CLOCK: i32 = 118;
 
 pub struct TaskbarWindow {
     hwnd: HWND,
+    tip: TaskbarTip,
 }
 
 struct TaskbarState {
@@ -57,6 +62,7 @@ struct TaskbarState {
     clock: String,
     date: String,
     start_held: bool,
+    tip: HWND,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +75,7 @@ enum Hover {
 impl TaskbarWindow {
     pub fn create(tray: HWND) -> Result<Self, String> {
         register_class()?;
+        let tip = TaskbarTip::create()?;
         let scale = dpi_scale();
         let height = px(BASE_HEIGHT, scale);
         let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
@@ -102,6 +109,7 @@ impl TaskbarWindow {
             clock: String::new(),
             date: String::new(),
             start_held: false,
+            tip: tip.hwnd(),
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -112,7 +120,7 @@ impl TaskbarWindow {
             let _ = SetTimer(hwnd, TIMER_SHELL, 1500, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        Ok(Self { hwnd })
+        Ok(Self { hwnd, tip })
     }
 }
 
@@ -201,8 +209,24 @@ unsafe extern "system" fn taskbar_proc(
                 let next = hit_test(state, x, y);
                 if next != state.hover {
                     state.hover = next;
+                    update_tip(hwnd, state);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            }
+            let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+            LRESULT(0)
+        }
+        0x02A3 => {
+            if let Some(state) = state_mut(hwnd) {
+                state.hover = Hover::None;
+                TaskbarTip::hide_hwnd(state.tip);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -223,9 +247,9 @@ unsafe extern "system" fn taskbar_proc(
             }
         }
         WM_RBUTTONUP => {
-            if let Some(state) = state_mut(hwnd) {
-                let _ = PostMessageW(state.tray, WM_STARTLITE_TASKBAR_MENU, WPARAM(0), LPARAM(0));
-            }
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            handle_right_click(hwnd, x, y);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -359,16 +383,23 @@ unsafe fn refresh_buttons(hwnd: HWND) {
                 }
             }
             used[index] = true;
+            let windows = matching_windows(&pin, &running);
             buttons.push(TaskbarButton {
                 title: pin.title,
-                path: pin.path,
+                path: pin.path.clone(),
+                target: pin.target.clone().unwrap_or(pin.path),
                 hwnd: Some(window),
+                pinned: true,
+                windows,
             });
         } else {
             buttons.push(TaskbarButton {
                 title: pin.title,
-                path: pin.path,
+                path: pin.path.clone(),
+                target: pin.target.unwrap_or(pin.path),
                 hwnd: None,
+                pinned: true,
+                windows: Vec::new(),
             });
         }
     }
@@ -398,12 +429,95 @@ unsafe fn refresh_buttons(hwnd: HWND) {
         };
         buttons.push(TaskbarButton {
             title: app.title.clone(),
+            target: path.clone(),
             path,
             hwnd: Some(app.hwnd),
+            pinned: false,
+            windows: vec![ButtonWindow {
+                hwnd: app.hwnd,
+                title: app.title.clone(),
+            }],
         });
     }
     state.buttons = buttons;
     let _ = InvalidateRect(hwnd, None, false);
+}
+
+fn matching_windows(
+    pin: &crate::taskbar_pins::TaskbarPin,
+    running: &[crate::running_apps::RunningApp],
+) -> Vec<ButtonWindow> {
+    running
+        .iter()
+        .filter(|app| pin_matches(pin, app))
+        .map(|app| ButtonWindow {
+            hwnd: app.hwnd,
+            title: app.title.clone(),
+        })
+        .collect()
+}
+
+unsafe fn update_tip(hwnd: HWND, state: &TaskbarState) {
+    match state.hover {
+        Hover::Start => TaskbarTip::show_hwnd(state.tip, "Пуск", px(8, state.scale), tip_y(hwnd), state.scale),
+        Hover::Button(index) => {
+            if let Some(button) = state.buttons.get(index) {
+                let left = px(BASE_START, state.scale) + index as i32 * px(BASE_BUTTON, state.scale);
+                let mut rect = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+                TaskbarTip::show_hwnd(
+                    state.tip,
+                    &button.title,
+                    rect.left + left,
+                    rect.top,
+                    state.scale,
+                );
+            }
+        }
+        Hover::None => TaskbarTip::hide_hwnd(state.tip),
+    }
+}
+
+fn tip_y(hwnd: HWND) -> i32 {
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+    }
+    rect.top
+}
+
+unsafe fn handle_right_click(hwnd: HWND, x: i32, y: i32) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    TaskbarTip::hide_hwnd(state.tip);
+    match hit_test(state, x, y) {
+        Hover::Button(index) => {
+            let Some(button) = state.buttons.get(index).cloned() else {
+                return;
+            };
+            let owner = state.tray;
+            match TaskbarButtonMenu::show(owner, &button) {
+                ButtonCommand::Close => {
+                    for window in &button.windows {
+                        RunningApps::close(window.hwnd);
+                    }
+                }
+                ButtonCommand::Pin => {
+                    let _ = TaskbarPins::pin(&button.title, &button.target);
+                    refresh_buttons(hwnd);
+                }
+                ButtonCommand::Unpin => {
+                    let _ = TaskbarPins::unpin(&button.target);
+                    refresh_buttons(hwnd);
+                }
+                ButtonCommand::None => {}
+            }
+        }
+        _ => {
+            let _ = PostMessageW(state.tray, WM_STARTLITE_TASKBAR_MENU, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn pin_matches(pin: &crate::taskbar_pins::TaskbarPin, app: &crate::running_apps::RunningApp) -> bool {
@@ -599,7 +713,12 @@ unsafe fn activate(hwnd: HWND, x: i32, y: i32) {
         }
         Hover::Button(index) => {
             if let Some(button) = state.buttons.get(index) {
-                if let Some(window) = button.hwnd {
+                if button.windows.len() > 1 {
+                    let left = px(BASE_START, state.scale) + index as i32 * px(BASE_BUTTON, state.scale);
+                    let mut rect = RECT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+                    WindowPicker::show(rect.left + left, rect.top, button.windows.clone());
+                } else if let Some(window) = button.hwnd {
                     RunningApps::activate(window);
                 } else {
                     launch_path(&button.path);

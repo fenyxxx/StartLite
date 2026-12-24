@@ -48,6 +48,95 @@ impl TaskbarPins {
         pins.sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
         pins
     }
+
+    pub fn pin(title: &str, target: &Path) -> Result<(), String> {
+        let folder = pin_folder().ok_or("Не найдена папка закреплённых программ")?;
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        if Self::load()
+            .iter()
+            .any(|pin| pin_matches_path(pin, target))
+        {
+            return Ok(());
+        }
+        let file = folder.join(format!("{}.lnk", sanitize_title(title)));
+        write_shortcut(&file, target)
+    }
+
+    pub fn unpin(target: &Path) -> Result<(), String> {
+        for pin in Self::load() {
+            if pin_matches_path(&pin, target) {
+                std::fs::remove_file(&pin.path).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_pinned(target: &Path) -> bool {
+        Self::load().iter().any(|pin| pin_matches_path(pin, target))
+    }
+
+    pub fn resolve_target(path: &Path) -> PathBuf {
+        shortcut_target(path).unwrap_or_else(|| path.to_path_buf())
+    }
+}
+
+fn pin_folder() -> Option<PathBuf> {
+    let appdata = env::var_os("APPDATA")?;
+    Some(PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
+}
+
+fn pin_matches_path(pin: &TaskbarPin, target: &Path) -> bool {
+    pin.target
+        .as_ref()
+        .map(|path| path.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()))
+        .unwrap_or(false)
+        || pin
+            .path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy())
+}
+
+fn sanitize_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Программа".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_shortcut(link_path: &Path, target: &Path) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("Не удалось создать ярлык: {error}"))?;
+        let target_wide: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        link.SetPath(PCWSTR(target_wide.as_ptr()))
+            .map_err(|error| format!("Не удалось указать программу: {error}"))?;
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|error| format!("Не удалось сохранить ярлык: {error}"))?;
+        let link_wide: Vec<u16> = link_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        persist
+            .Save(PCWSTR(link_wide.as_ptr()), true)
+            .map_err(|error| format!("Не удалось записать ярлык: {error}"))?;
+    }
+    Ok(())
 }
 
 fn shortcut_target(path: &Path) -> Option<PathBuf> {

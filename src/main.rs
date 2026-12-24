@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod button_window;
+mod file_search;
 mod power_action;
 mod menu_theme;
 mod program_catalog;
@@ -9,12 +11,16 @@ mod shell_icon;
 mod shell_taskbar;
 mod start_menu_model;
 mod menu_animation;
+mod start_menu_item_menu;
 mod start_menu_window;
 mod taskbar_button;
+mod taskbar_button_menu;
 mod taskbar_pins;
+mod taskbar_tip;
 mod taskbar_window;
 mod tray_app;
 mod win_key_hook;
+mod window_picker;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
