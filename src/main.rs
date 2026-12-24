@@ -4,6 +4,7 @@ mod autostart;
 mod button_window;
 mod file_search;
 mod popup_place;
+mod preview_card;
 mod power_action;
 mod menu_theme;
 mod program_catalog;
@@ -22,6 +23,7 @@ mod taskbar_window;
 mod tray_app;
 mod win_key_hook;
 mod window_picker;
+mod window_preview;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};

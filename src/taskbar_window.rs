@@ -4,8 +4,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
-    FW_NORMAL, HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetPixel, InvalidateRect, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, FW_NORMAL, HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -14,8 +14,9 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, KillTimer,
-    LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
+    GetCursorPos, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP,
     WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
     WM_TIMER,
@@ -32,7 +33,11 @@ use crate::taskbar_button::TaskbarButton;
 use crate::taskbar_button_menu::{ButtonCommand, TaskbarButtonMenu};
 use crate::taskbar_pins::TaskbarPins;
 use crate::taskbar_tip::TaskbarTip;
+use crate::preview_card::{
+    WM_STARTLITE_PREVIEW_CLOSE, WM_STARTLITE_PREVIEW_FOCUS, WM_STARTLITE_PREVIEW_LEAVE,
+};
 use crate::window_picker::WindowPicker;
+use crate::window_preview::WindowPreview;
 const CLASS_NAME: PCWSTR = w!("StartLiteTaskbarWindow");
 const APPBAR_CALLBACK: u32 = WM_APP + 50;
 pub const WM_STARTLITE_TASKBAR_MENU: u32 = WM_APP + 60;
@@ -40,6 +45,8 @@ pub const WM_STARTLITE_START_CLICK: u32 = WM_APP + 61;
 const TIMER_CLOCK: usize = 1;
 const TIMER_APPS: usize = 2;
 const TIMER_SHELL: usize = 3;
+const TIMER_PREVIEW_SHOW: usize = 4;
+const TIMER_PREVIEW_HIDE: usize = 5;
 const BASE_HEIGHT: i32 = 52;
 const BASE_START: i32 = 52;
 const BASE_BUTTON: i32 = 46;
@@ -63,6 +70,9 @@ struct TaskbarState {
     date: String,
     start_held: bool,
     tip: HWND,
+    bar_color: u32,
+    preview: WindowPreview,
+    preview_button: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +120,9 @@ impl TaskbarWindow {
             date: String::new(),
             start_held: false,
             tip: tip.hwnd(),
+            bar_color: MenuTheme::system().background,
+            preview: WindowPreview::new(),
+            preview_button: None,
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -130,8 +143,10 @@ impl Drop for TaskbarWindow {
             if !self.hwnd.0.is_null() {
                 let _ = KillTimer(self.hwnd, TIMER_CLOCK);
                 let _ = KillTimer(self.hwnd, TIMER_APPS);
-                let _ = KillTimer(self.hwnd, TIMER_SHELL);
-                let _ = DestroyWindow(self.hwnd);
+            let _ = KillTimer(self.hwnd, TIMER_SHELL);
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_SHOW);
+            let _ = KillTimer(self.hwnd, TIMER_PREVIEW_HIDE);
+            let _ = DestroyWindow(self.hwnd);
             }
         }
         ShellTaskbar::show();
@@ -210,6 +225,7 @@ unsafe extern "system" fn taskbar_proc(
                 if next != state.hover {
                     state.hover = next;
                     update_tip(hwnd, state);
+                    schedule_preview(hwnd, state);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -226,6 +242,8 @@ unsafe extern "system" fn taskbar_proc(
             if let Some(state) = state_mut(hwnd) {
                 state.hover = Hover::None;
                 TaskbarTip::hide_hwnd(state.tip);
+                let _ = KillTimer(hwnd, TIMER_PREVIEW_SHOW);
+                let _ = SetTimer(hwnd, TIMER_PREVIEW_HIDE, 280, None);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -252,11 +270,26 @@ unsafe extern "system" fn taskbar_proc(
             handle_right_click(hwnd, x, y);
             LRESULT(0)
         }
+        WM_STARTLITE_PREVIEW_FOCUS => {
+            hide_preview(hwnd);
+            LRESULT(0)
+        }
+        WM_STARTLITE_PREVIEW_CLOSE => {
+            refresh_buttons(hwnd);
+            hide_preview(hwnd);
+            LRESULT(0)
+        }
+        WM_STARTLITE_PREVIEW_LEAVE => {
+            let _ = SetTimer(hwnd, TIMER_PREVIEW_HIDE, 280, None);
+            LRESULT(0)
+        }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_CLOCK => {}
                 TIMER_APPS => refresh_buttons(hwnd),
                 TIMER_SHELL => fit_beside_tray(hwnd),
+                TIMER_PREVIEW_SHOW => show_preview(hwnd),
+                TIMER_PREVIEW_HIDE => hide_preview_if_away(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -281,6 +314,11 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
     };
     if let Some(state) = state_mut(hwnd) {
         state.height = area.height.max(1);
+    }
+    if let Some(color) = sample_tray_color() {
+        if let Some(state) = state_mut(hwnd) {
+            state.bar_color = color;
+        }
     }
     let _ = MoveWindow(hwnd, 0, area.top, area.left.max(1), area.height.max(1), true);
     let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
@@ -440,6 +478,17 @@ unsafe fn refresh_buttons(hwnd: HWND) {
         });
     }
     state.buttons = buttons;
+    if state.preview.is_visible() {
+        let still_grouped = state
+            .preview_button
+            .and_then(|index| state.buttons.get(index))
+            .map(|button| button.windows.len() > 1)
+            .unwrap_or(false);
+        if !still_grouped {
+            state.preview.hide();
+            state.preview_button = None;
+        }
+    }
     let _ = InvalidateRect(hwnd, None, false);
 }
 
@@ -462,6 +511,10 @@ unsafe fn update_tip(hwnd: HWND, state: &TaskbarState) {
         Hover::Start => TaskbarTip::show_hwnd(state.tip, "Пуск", px(8, state.scale), tip_y(hwnd), state.scale),
         Hover::Button(index) => {
             if let Some(button) = state.buttons.get(index) {
+                if button.windows.len() > 1 {
+                    TaskbarTip::hide_hwnd(state.tip);
+                    return;
+                }
                 let left = px(BASE_START, state.scale) + index as i32 * px(BASE_BUTTON, state.scale);
                 let mut rect = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
@@ -478,6 +531,119 @@ unsafe fn update_tip(hwnd: HWND, state: &TaskbarState) {
     }
 }
 
+unsafe fn schedule_preview(hwnd: HWND, state: &mut TaskbarState) {
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_SHOW);
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_HIDE);
+    let multi = match state.hover {
+        Hover::Button(index) => state
+            .buttons
+            .get(index)
+            .map(|button| button.windows.len() > 1)
+            .unwrap_or(false),
+        _ => false,
+    };
+    if multi {
+        if state.preview_button != match state.hover {
+            Hover::Button(index) => Some(index),
+            _ => None,
+        } {
+            state.preview.hide();
+        }
+        let _ = SetTimer(hwnd, TIMER_PREVIEW_SHOW, 350, None);
+    } else if state.preview.is_visible() {
+        let _ = SetTimer(hwnd, TIMER_PREVIEW_HIDE, 280, None);
+    }
+}
+
+unsafe fn show_preview(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_SHOW);
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    let Hover::Button(index) = state.hover else {
+        return;
+    };
+    let Some(button) = state.buttons.get(index) else {
+        return;
+    };
+    if button.windows.len() < 2 {
+        return;
+    }
+    let left = px(BASE_START, state.scale) + index as i32 * px(BASE_BUTTON, state.scale);
+    let button_width = px(BASE_BUTTON, state.scale);
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rect);
+    let windows = button.windows.clone();
+    let scale = state.scale;
+    state.preview.show(
+        hwnd,
+        rect.left + left + button_width / 2,
+        rect.top,
+        &windows,
+        scale,
+    );
+    state.preview_button = Some(index);
+}
+
+unsafe fn hide_preview_if_away(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_HIDE);
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    if state.preview.contains_cursor() || cursor_on_preview_button(hwnd, state) {
+        return;
+    }
+    state.preview.hide();
+    state.preview_button = None;
+}
+
+unsafe fn hide_preview(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_SHOW);
+    let _ = KillTimer(hwnd, TIMER_PREVIEW_HIDE);
+    if let Some(state) = state_mut(hwnd) {
+        state.preview.hide();
+        state.preview_button = None;
+    }
+}
+
+unsafe fn cursor_on_preview_button(hwnd: HWND, state: &TaskbarState) -> bool {
+    let Some(index) = state.preview_button else {
+        return false;
+    };
+    let mut point = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut point);
+    let mut rect = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rect);
+    if point.y < rect.top || point.y > rect.bottom {
+        return false;
+    }
+    hit_test(state, point.x - rect.left, point.y - rect.top) == Hover::Button(index)
+}
+
+fn sample_tray_color() -> Option<u32> {
+    unsafe {
+        let shell = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let tray = FindWindowExW(shell, None, w!("TrayNotifyWnd"), None).ok()?;
+        let mut rect = RECT::default();
+        GetWindowRect(tray, &mut rect).ok()?;
+        let hdc = GetDC(None);
+        if hdc.0.is_null() {
+            return None;
+        }
+        let y = (rect.top + rect.bottom) / 2;
+        let mut sampled = None;
+        for dx in [2, 4, 8] {
+            let pixel = GetPixel(hdc, rect.left + dx, y);
+            if pixel.0 != 0xFFFF_FFFF {
+                sampled = Some(pixel.0);
+                break;
+            }
+        }
+        let _ = ReleaseDC(None, hdc);
+        sampled
+    }
+}
+
 fn tip_y(hwnd: HWND) -> i32 {
     let mut rect = RECT::default();
     unsafe {
@@ -491,6 +657,10 @@ unsafe fn handle_right_click(hwnd: HWND, x: i32, y: i32) {
         return;
     };
     TaskbarTip::hide_hwnd(state.tip);
+    hide_preview(hwnd);
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
     match hit_test(state, x, y) {
         Hover::Button(index) => {
             let Some(button) = state.buttons.get(index).cloned() else {
@@ -544,7 +714,7 @@ unsafe fn paint(hwnd: HWND) {
     let memory = CreateCompatibleDC(hdc);
     let bitmap = CreateCompatibleBitmap(hdc, rect.right.max(1), rect.bottom.max(1));
     let old_bitmap = SelectObject(memory, bitmap);
-    fill(memory, &rect, state.theme.background);
+    fill(memory, &rect, state.bar_color);
     paint_start(memory, state, &rect);
     paint_buttons(memory, state, &rect);
     let top = RECT {

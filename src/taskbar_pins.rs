@@ -6,7 +6,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     STGM_READ,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 #[derive(Clone)]
 pub struct TaskbarPin {
@@ -139,6 +139,16 @@ fn write_shortcut(link_path: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn explorer_fallback(path: &Path) -> Option<PathBuf> {
+    let title = path.file_stem().and_then(|value| value.to_str()).unwrap_or("");
+    if !title.eq_ignore_ascii_case("File Explorer") {
+        return None;
+    }
+    let windir = env::var_os("WINDIR")?;
+    let explorer = PathBuf::from(windir).join("explorer.exe");
+    explorer.exists().then_some(explorer)
+}
+
 fn shortcut_target(path: &Path) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -151,16 +161,21 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
             .collect();
         persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
         let mut target = [0u16; 260];
-        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        if link.GetPath(&mut target, std::ptr::null_mut(), 0).is_err()
+            || target.first().copied().unwrap_or(0) == 0
+        {
+            target = [0u16; 260];
+            let _ = link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
+        }
         let end = target.iter().position(|ch| *ch == 0).unwrap_or(target.len());
         if end == 0 {
-            return None;
+            return explorer_fallback(path);
         }
         let resolved = PathBuf::from(String::from_utf16_lossy(&target[..end]));
         if resolved.exists() {
             Some(resolved)
         } else {
-            None
+            explorer_fallback(path)
         }
     }
 }
