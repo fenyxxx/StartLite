@@ -1,6 +1,8 @@
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn, HRGN};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, GetWindowRgnBox, SetWindowRgn, GDI_REGION_TYPE, HRGN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowRect,
     GetWindowTextW, IsWindowVisible, ShowWindow, SM_CYSCREEN, SW_HIDE, SW_SHOW,
@@ -26,16 +28,11 @@ impl ShellTaskbar {
         set_system_start_visible(true);
     }
 
-    pub fn show_tray_only() -> Option<TrayArea> {
+    pub fn reveal_tray() -> Option<TrayArea> {
         set_visible(true);
         set_system_start_visible(false);
-        clip_to_tray()
-    }
-
-    pub fn clip_from(left: i32) -> Option<TrayArea> {
-        set_visible(true);
-        set_system_start_visible(false);
-        clip_shell(left)
+        clear_region();
+        Self::tray_metrics()
     }
 
     pub fn tray_metrics() -> Option<TrayArea> {
@@ -66,36 +63,13 @@ impl ShellTaskbar {
     }
 }
 
-fn clip_to_tray() -> Option<TrayArea> {
-    let metrics = ShellTaskbar::tray_metrics()?;
-    clip_shell(metrics.left)
-}
-
-fn clip_shell(left: i32) -> Option<TrayArea> {
-    unsafe {
-        let shell = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        let mut shell_rect = RECT::default();
-        let _ = GetWindowRect(shell, &mut shell_rect);
-        let clip_left = left.clamp(shell_rect.left, shell_rect.right - 1);
-        let region = CreateRectRgn(
-            clip_left - shell_rect.left,
-            0,
-            shell_rect.right - shell_rect.left,
-            shell_rect.bottom - shell_rect.top,
-        );
-        let _ = SetWindowRgn(shell, region, true);
-        Some(TrayArea {
-            left: clip_left,
-            top: shell_rect.top,
-            height: shell_rect.bottom - shell_rect.top,
-        })
-    }
-}
-
 fn clear_region() {
     unsafe {
         if let Ok(shell) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            let _ = SetWindowRgn(shell, HRGN::default(), true);
+            let mut rect = RECT::default();
+            if GetWindowRgnBox(shell, &mut rect) != GDI_REGION_TYPE(0) {
+                let _ = SetWindowRgn(shell, HRGN::default(), true);
+            }
         }
     }
 }

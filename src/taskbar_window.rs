@@ -142,7 +142,7 @@ impl TaskbarWindow {
             fit_beside_tray(hwnd);
             let _ = SetTimer(hwnd, TIMER_CLOCK, 1000, None);
             let _ = SetTimer(hwnd, TIMER_APPS, 1000, None);
-            let _ = SetTimer(hwnd, TIMER_SHELL, 1500, None);
+            let _ = SetTimer(hwnd, TIMER_SHELL, 250, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         Ok(Self { hwnd, tip })
@@ -373,9 +373,11 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
         .map(|state| state.tray_width.max(natural))
         .unwrap_or(natural);
     let place = TrayLayout::place(screen, metrics.left, requested);
-    let Some(area) = ShellTaskbar::clip_from(place.clip_left) else {
+    let Some(area) = ShellTaskbar::reveal_tray() else {
         return;
     };
+    let bar_width = place.bar_width.max(1);
+    let bar_height = area.height.max(1);
     if let Some(state) = state_mut(hwnd) {
         state.height = area.height.max(1);
         state.screen_width = screen;
@@ -387,17 +389,24 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
             state.bar_color = color;
         }
     }
-    let _ = MoveWindow(hwnd, 0, area.top, place.bar_width.max(1), area.height.max(1), true);
+    let _ = MoveWindow(hwnd, 0, area.top, bar_width, bar_height, true);
     let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
         0,
         area.top,
-        place.bar_width.max(1),
-        area.height.max(1),
+        bar_width,
+        bar_height,
         windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
     );
-    let _ = InvalidateRect(hwnd, None, false);
+    let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+        hwnd,
+        None,
+        None,
+        windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+            | windows::Win32::Graphics::Gdi::RDW_ERASE
+            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+    );
 }
 
 unsafe fn register_appbar(hwnd: HWND, create: bool) {
@@ -1063,6 +1072,7 @@ unsafe fn finish_splitter_drag(hwnd: HWND) -> bool {
     let width = state.tray_width;
     let _ = ReleaseCapture();
     TrayLayout::save(width);
+    fit_beside_tray(hwnd);
     true
 }
 
