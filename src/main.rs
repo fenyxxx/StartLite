@@ -15,6 +15,7 @@ mod start_menu_model;
 mod menu_animation;
 mod start_menu_item_menu;
 mod start_menu_window;
+mod toast_activation;
 mod taskbar_button;
 mod taskbar_button_menu;
 mod taskbar_pins;

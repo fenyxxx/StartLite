@@ -1,15 +1,23 @@
 use std::path::PathBuf;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, mouse_event, SetFocus, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE,
-    GW_OWNER, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[derive(Clone)]
@@ -35,7 +43,7 @@ impl RunningApps {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(hwnd);
+            force_foreground(hwnd);
         }
     }
 
@@ -50,19 +58,154 @@ impl RunningApps {
         }
     }
 
+    pub fn focus_label(label: &str) -> bool {
+        let needle = normalize(label);
+        if needle.is_empty() {
+            return false;
+        }
+        let matched = Self::list().into_iter().find(|app| app_matches(app, &needle));
+        if let Some(app) = matched {
+            Self::focus(app.hwnd);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn activate(hwnd: HWND) {
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+                force_foreground(hwnd);
                 return;
             }
-            let foreground = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            let foreground = GetForegroundWindow();
             if foreground == hwnd {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
-                let _ = SetForegroundWindow(hwnd);
+                force_foreground(hwnd);
             }
+        }
+    }
+}
+
+unsafe fn force_foreground(hwnd: HWND) {
+    let foreground = GetForegroundWindow();
+    if foreground == hwnd {
+        let _ = BringWindowToTop(hwnd);
+        return;
+    }
+    let current = GetCurrentThreadId();
+    let foreground_thread = thread_of(foreground);
+    let target_thread = thread_of(hwnd);
+    attach(current, foreground_thread, true);
+    attach(current, target_thread, true);
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    attach(current, target_thread, false);
+    attach(current, foreground_thread, false);
+    if GetForegroundWindow() != hwnd {
+        keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+    if GetForegroundWindow() != hwnd {
+        raise_and_click(hwnd);
+    }
+}
+
+unsafe fn raise_and_click(hwnd: HWND) {
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let was_topmost = style & WS_EX_TOPMOST.0 != 0;
+    if !was_topmost {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    click_caption(hwnd);
+    if !was_topmost {
+        clear_topmost(hwnd);
+    }
+    if GetForegroundWindow() != hwnd {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+}
+
+unsafe fn clear_topmost(hwnd: HWND) {
+    for _ in 0..4 {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if style & WS_EX_TOPMOST.0 == 0 {
+            return;
+        }
+    }
+}
+
+unsafe fn click_caption(hwnd: HWND) {
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    if rect.right - rect.left < 40 || rect.bottom - rect.top < 24 {
+        return;
+    }
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let x = (rect.left + 80).clamp(rect.left + 16, (rect.right - 80).max(rect.left + 16));
+    let y = (rect.top + 16).clamp(8, (rect.bottom - 8).max(8));
+    let _ = SetCursorPos(x, y);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    let _ = SetCursorPos(cursor.x, cursor.y);
+}
+
+fn app_matches(app: &RunningApp, needle: &str) -> bool {
+    let stem = app
+        .path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(normalize)
+        .unwrap_or_default();
+    let title = normalize(&app.title);
+    stem == needle || title.contains(needle) || (stem.len() >= 4 && needle.contains(&stem))
+}
+
+fn normalize(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+unsafe fn thread_of(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        0
+    } else {
+        GetWindowThreadProcessId(hwnd, None)
+    }
+}
+
+fn attach(current: u32, other: u32, enable: bool) {
+    if other != 0 && other != current {
+        unsafe {
+            let _ = AttachThreadInput(current, other, enable);
         }
     }
 }

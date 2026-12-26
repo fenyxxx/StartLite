@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::popup_place::PopupPlace;
@@ -22,6 +22,7 @@ use crate::shell_taskbar::ShellTaskbar;
 use crate::start_menu_window::StartMenuWindow;
 use crate::taskbar_window::WM_STARTLITE_START_CLICK;
 use crate::taskbar_window::{TaskbarWindow, WM_STARTLITE_TASKBAR_MENU};
+use crate::toast_activation::{ToastActivation, TIMER_TOAST, WM_STARTLITE_TOAST_CLICK};
 use crate::win_key_hook::{
     hotkey_message, WinKeyHook, WM_STARTLITE_BACKUP, WM_STARTLITE_EMERGENCY, WM_STARTLITE_TOGGLE,
 };
@@ -38,6 +39,7 @@ pub struct TrayApp {
     menu: StartMenuWindow,
     taskbar: TaskbarWindow,
     hook: Option<WinKeyHook>,
+    toast: Option<ToastActivation>,
 }
 
 impl TrayApp {
@@ -68,10 +70,12 @@ impl TrayApp {
         let menu = StartMenuWindow::create()?;
         let taskbar = TaskbarWindow::create(hwnd)?;
         let hook = WinKeyHook::install(hwnd)?;
+        let toast = ToastActivation::install(hwnd).ok();
         let app = Box::new(Self {
             menu,
             taskbar,
             hook: Some(hook),
+            toast,
         });
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -147,6 +151,20 @@ unsafe extern "system" fn tray_proc(
         }
         WM_STARTLITE_TASKBAR_MENU => {
             show_context_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_STARTLITE_TOAST_CLICK => {
+            if let Some(app) = app_mut(hwnd) {
+                if app.toast.is_some() {
+                    ToastActivation::note_click(hwnd, wparam.0 as i32, lparam.0 as i32);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOAST {
+                ToastActivation::finish(hwnd);
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -346,6 +364,9 @@ unsafe fn free_app(hwnd: HWND) {
     let mut app = Box::from_raw(ptr);
     if let Some(hook) = app.hook.as_mut() {
         hook.uninstall();
+    }
+    if let Some(toast) = app.toast.as_mut() {
+        toast.uninstall();
     }
     let _ = &app.taskbar;
 }
