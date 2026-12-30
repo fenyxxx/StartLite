@@ -900,7 +900,22 @@ unsafe fn paint_footer(hdc: HDC, state: &MenuState, rect: &RECT) {
     }
     let _ = SetTextColor(hdc, COLORREF(state.theme.text));
     draw_text(hdc, "Выход из системы", log_rect.left + px(8, state.layout.scale), log_rect.top, log_rect.right, log_rect.bottom);
-    draw_text(hdc, "Питание", off_rect.left + px(8, state.layout.scale), off_rect.top, off_rect.right, off_rect.bottom);
+    draw_text(
+        hdc,
+        "Выключение",
+        off_rect.left + px(8, state.layout.scale),
+        off_rect.top,
+        off_rect.right - px(22, state.layout.scale),
+        off_rect.bottom,
+    );
+    draw_text(
+        hdc,
+        "›",
+        off_rect.right - px(22, state.layout.scale),
+        off_rect.top,
+        off_rect.right - px(6, state.layout.scale),
+        off_rect.bottom,
+    );
     SelectObject(hdc, old_font);
 }
 
