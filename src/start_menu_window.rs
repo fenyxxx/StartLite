@@ -30,6 +30,7 @@ use crate::file_search::FileSearch;
 use crate::menu_animation::MenuAnimation;
 use crate::menu_theme::MenuTheme;
 use crate::power_action::PowerAction;
+use crate::power_menu::{PowerCommand, PowerMenu};
 use crate::shell_icon::{draw_icon, IconCache};
 use crate::start_menu_item_menu::{ItemCommand, StartMenuItemMenu};
 use crate::start_menu_model::{MenuPlace, MenuProgram, StartMenuModel};
@@ -899,7 +900,7 @@ unsafe fn paint_footer(hdc: HDC, state: &MenuState, rect: &RECT) {
     }
     let _ = SetTextColor(hdc, COLORREF(state.theme.text));
     draw_text(hdc, "Выход из системы", log_rect.left + px(8, state.layout.scale), log_rect.top, log_rect.right, log_rect.bottom);
-    draw_text(hdc, "Выключение", off_rect.left + px(8, state.layout.scale), off_rect.top, off_rect.right, off_rect.bottom);
+    draw_text(hdc, "Питание", off_rect.left + px(8, state.layout.scale), off_rect.top, off_rect.right, off_rect.bottom);
     SelectObject(hdc, old_font);
 }
 
@@ -1120,8 +1121,36 @@ unsafe fn activate_hit(hwnd: HWND, x: i32, y: i32) {
             begin_close_animation(hwnd);
             PowerAction::log_off();
         }
-        Hit::ShutDown => PowerAction::shut_down(),
+        Hit::ShutDown => show_power_menu(hwnd),
         Hit::None => {}
+    }
+}
+
+unsafe fn show_power_menu(hwnd: HWND) {
+    if let Some(state) = state_mut(hwnd) {
+        state.popup_open = true;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
+    let footer = state_mut(hwnd)
+        .map(|state| state.layout.footer)
+        .unwrap_or(52);
+    let command = PowerMenu::show(hwnd, rect.right - 12, rect.bottom - footer);
+    if let Some(state) = state_mut(hwnd) {
+        state.popup_open = false;
+    }
+    if command == PowerCommand::None {
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(state_search(hwnd));
+        return;
+    }
+    begin_close_animation(hwnd);
+    match command {
+        PowerCommand::Lock => PowerAction::lock(),
+        PowerCommand::Sleep => PowerAction::sleep(),
+        PowerCommand::Hibernate => PowerAction::hibernate(),
+        PowerCommand::Restart => PowerAction::restart(),
+        PowerCommand::ShutDown => PowerAction::shut_down(),
+        PowerCommand::None => {}
     }
 }
 

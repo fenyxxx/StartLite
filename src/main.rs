@@ -6,6 +6,7 @@ mod file_search;
 mod popup_place;
 mod preview_card;
 mod power_action;
+mod power_menu;
 mod menu_theme;
 mod program_catalog;
 mod running_apps;
