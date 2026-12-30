@@ -26,6 +26,7 @@ mod tray_app;
 mod tray_color;
 mod tray_icons;
 mod tray_layout;
+mod tray_system_icons;
 mod win_key_hook;
 mod window_picker;
 mod window_preview;

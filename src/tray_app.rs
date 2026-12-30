@@ -7,9 +7,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetMessageW, LoadCursorW, LoadIconW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    DispatchMessageW, GetMessageW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -23,6 +23,7 @@ use crate::start_menu_window::StartMenuWindow;
 use crate::taskbar_window::WM_STARTLITE_START_CLICK;
 use crate::taskbar_window::{TaskbarWindow, WM_STARTLITE_TASKBAR_MENU};
 use crate::toast_activation::{ToastActivation, TIMER_TOAST, WM_STARTLITE_TOAST_CLICK};
+use crate::tray_system_icons::{TraySystemIcons, WM_STARTLITE_TRAY_ICON};
 use crate::win_key_hook::{
     hotkey_message, WinKeyHook, WM_STARTLITE_BACKUP, WM_STARTLITE_EMERGENCY, WM_STARTLITE_TOGGLE,
 };
@@ -34,12 +35,14 @@ const MENU_OPEN: usize = 2001;
 const MENU_HOOK: usize = 2002;
 const MENU_AUTOSTART: usize = 2003;
 const MENU_EXIT: usize = 2004;
+const TIMER_TRAY_ICONS: usize = 10;
 
 pub struct TrayApp {
     menu: StartMenuWindow,
     taskbar: TaskbarWindow,
     hook: Option<WinKeyHook>,
     toast: Option<ToastActivation>,
+    tray_icons: Option<TraySystemIcons>,
 }
 
 impl TrayApp {
@@ -71,11 +74,13 @@ impl TrayApp {
         let taskbar = TaskbarWindow::create(hwnd)?;
         let hook = WinKeyHook::install(hwnd)?;
         let toast = ToastActivation::install(hwnd).ok();
+        let tray_icons = TraySystemIcons::install(hwnd).ok();
         let app = Box::new(Self {
             menu,
             taskbar,
             hook: Some(hook),
             toast,
+            tray_icons,
         });
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -86,6 +91,9 @@ impl TrayApp {
         }
 
         add_tray_icon(hwnd)?;
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_TRAY_ICONS, 2000, None);
+        }
         message_loop();
         Ok(())
     }
@@ -161,9 +169,16 @@ unsafe extern "system" fn tray_proc(
             }
             LRESULT(0)
         }
+        WM_STARTLITE_TRAY_ICON => {
+            TraySystemIcons::open(wparam.0);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_TOAST {
                 ToastActivation::finish(hwnd);
+            }
+            if wparam.0 == TIMER_TRAY_ICONS {
+                TraySystemIcons::refresh();
             }
             LRESULT(0)
         }
@@ -190,6 +205,7 @@ unsafe extern "system" fn tray_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_TRAY_ICONS);
             remove_tray_icon(hwnd);
             free_app(hwnd);
             PostQuitMessage(0);
@@ -367,6 +383,9 @@ unsafe fn free_app(hwnd: HWND) {
     }
     if let Some(toast) = app.toast.as_mut() {
         toast.uninstall();
+    }
+    if let Some(tray_icons) = app.tray_icons.as_mut() {
+        tray_icons.uninstall();
     }
     let _ = &app.taskbar;
 }
