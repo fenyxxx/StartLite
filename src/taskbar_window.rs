@@ -141,6 +141,7 @@ impl TaskbarWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             refresh_buttons(hwnd);
             fit_beside_tray(hwnd);
+            refresh_bar_color(hwnd);
             let _ = SetTimer(hwnd, TIMER_CLOCK, 1000, None);
             let _ = SetTimer(hwnd, TIMER_APPS, 1000, None);
             let _ = SetTimer(hwnd, TIMER_SHELL, 250, None);
@@ -229,6 +230,10 @@ unsafe extern "system" fn taskbar_proc(
         WM_PAINT => {
             paint(hwnd);
             LRESULT(0)
+        }
+        0x0015 | 0x001A | 0x031A | 0x0320 => {
+            refresh_bar_color(hwnd);
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -348,6 +353,18 @@ unsafe extern "system" fn taskbar_proc(
     }
 }
 
+unsafe fn refresh_bar_color(hwnd: HWND) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    if TrayColor::screen_covered() {
+        return;
+    }
+    if state.tray_color.adopt(TrayColor::sample()) {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
 unsafe fn fit_beside_tray(hwnd: HWND) {
     let Some(metrics) = ShellTaskbar::tray_metrics() else {
         return;
@@ -375,14 +392,11 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
     };
     let bar_width = place.bar_width.max(1);
     let bar_height = area.height.max(1);
-    let mut color_changed = false;
     if let Some(state) = state_mut(hwnd) {
         state.height = area.height.max(1);
         state.screen_width = screen;
         state.tray_width = place.tray_width;
         state.separator_x = place.separator_x.min(place.bar_width);
-        let hold_color = TrayColor::cursor_on_bar(area.top, bar_height) || TrayColor::screen_covered();
-        color_changed = state.tray_color.observe(TrayColor::sample(), hold_color);
     }
     let mut current = RECT::default();
     let _ = GetWindowRect(hwnd, &mut current);
@@ -415,7 +429,7 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOREDRAW,
         );
     }
-    if moved || color_changed {
+    if moved {
         let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
             hwnd,
             None,
