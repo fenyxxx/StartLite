@@ -4,8 +4,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetPixel, InvalidateRect, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, FW_NORMAL, HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+    FW_NORMAL, HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetCursorPos, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP,
@@ -37,6 +37,7 @@ use crate::preview_card::{
     WM_STARTLITE_PREVIEW_CLOSE, WM_STARTLITE_PREVIEW_FOCUS, WM_STARTLITE_PREVIEW_LEAVE,
 };
 use crate::window_picker::WindowPicker;
+use crate::tray_color::TrayColor;
 use crate::tray_icons::TrayIcons;
 use crate::tray_layout::TrayLayout;
 use crate::window_preview::WindowPreview;
@@ -72,7 +73,7 @@ struct TaskbarState {
     date: String,
     start_held: bool,
     tip: HWND,
-    bar_color: u32,
+    tray_color: TrayColor,
     preview: WindowPreview,
     preview_button: Option<usize>,
     tray_width: i32,
@@ -127,7 +128,7 @@ impl TaskbarWindow {
             date: String::new(),
             start_held: false,
             tip: tip.hwnd(),
-            bar_color: MenuTheme::system().background,
+            tray_color: TrayColor::new(MenuTheme::system().background),
             preview: WindowPreview::new(),
             preview_button: None,
             tray_width: TrayLayout::load().unwrap_or(0),
@@ -353,60 +354,77 @@ unsafe fn fit_beside_tray(hwnd: HWND) {
     };
     let screen = GetSystemMetrics(SM_CXSCREEN).max(1);
     let natural = (screen - metrics.left).max(1);
-    if let Some(state) = state_mut(hwnd) {
+    let user_width = if let Some(state) = state_mut(hwnd) {
         if state.tray_icons.base_width() == 0 {
             state.tray_icons.set_base_width(natural);
         }
-        let desired = if state.tray_width > 0 {
-            state.tray_width
-        } else {
-            state.tray_icons.base_width().max(natural)
-        };
+        let desired = TrayLayout::desired_width(state.tray_width, natural);
+        state.tray_width = desired;
         let count = state.tray_icons.fit_count(desired);
         state.tray_icons.apply(count);
-    }
+        desired
+    } else {
+        natural
+    };
     let Some(metrics) = ShellTaskbar::tray_metrics() else {
         return;
     };
-    let natural = (screen - metrics.left).max(1);
-    let requested = state_mut(hwnd)
-        .map(|state| state.tray_width.max(natural))
-        .unwrap_or(natural);
-    let place = TrayLayout::place(screen, metrics.left, requested);
+    let place = TrayLayout::place(screen, metrics.left, user_width);
     let Some(area) = ShellTaskbar::reveal_tray() else {
         return;
     };
     let bar_width = place.bar_width.max(1);
     let bar_height = area.height.max(1);
+    let mut color_changed = false;
     if let Some(state) = state_mut(hwnd) {
         state.height = area.height.max(1);
         state.screen_width = screen;
         state.tray_width = place.tray_width;
         state.separator_x = place.separator_x.min(place.bar_width);
+        let hold_color = TrayColor::cursor_on_bar(area.top, bar_height) || TrayColor::screen_covered();
+        color_changed = state.tray_color.observe(TrayColor::sample(), hold_color);
     }
-    if let Some(color) = sample_tray_color() {
-        if let Some(state) = state_mut(hwnd) {
-            state.bar_color = color;
-        }
+    let mut current = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut current);
+    let moved = current.left != 0
+        || current.top != area.top
+        || current.right - current.left != bar_width
+        || current.bottom - current.top != bar_height;
+    if moved {
+        let _ = MoveWindow(hwnd, 0, area.top, bar_width, bar_height, true);
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
+            0,
+            area.top,
+            bar_width,
+            bar_height,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+    } else {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOREDRAW,
+        );
     }
-    let _ = MoveWindow(hwnd, 0, area.top, bar_width, bar_height, true);
-    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-        hwnd,
-        windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
-        0,
-        area.top,
-        bar_width,
-        bar_height,
-        windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-    );
-    let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-        hwnd,
-        None,
-        None,
-        windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-            | windows::Win32::Graphics::Gdi::RDW_ERASE
-            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
-    );
+    if moved || color_changed {
+        let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+            hwnd,
+            None,
+            None,
+            windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                | windows::Win32::Graphics::Gdi::RDW_ERASE
+                | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+        );
+    }
 }
 
 unsafe fn register_appbar(hwnd: HWND, create: bool) {
@@ -696,30 +714,6 @@ unsafe fn cursor_on_preview_button(hwnd: HWND, state: &TaskbarState) -> bool {
     hit_test(state, point.x - rect.left, point.y - rect.top) == Hover::Button(index)
 }
 
-fn sample_tray_color() -> Option<u32> {
-    unsafe {
-        let shell = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        let tray = FindWindowExW(shell, None, w!("TrayNotifyWnd"), None).ok()?;
-        let mut rect = RECT::default();
-        GetWindowRect(tray, &mut rect).ok()?;
-        let hdc = GetDC(None);
-        if hdc.0.is_null() {
-            return None;
-        }
-        let y = (rect.top + rect.bottom) / 2;
-        let mut sampled = None;
-        for dx in [2, 4, 8] {
-            let pixel = GetPixel(hdc, rect.left + dx, y);
-            if pixel.0 != 0xFFFF_FFFF {
-                sampled = Some(pixel.0);
-                break;
-            }
-        }
-        let _ = ReleaseDC(None, hdc);
-        sampled
-    }
-}
-
 fn tip_y(hwnd: HWND) -> i32 {
     let mut rect = RECT::default();
     unsafe {
@@ -790,7 +784,7 @@ unsafe fn paint(hwnd: HWND) {
     let memory = CreateCompatibleDC(hdc);
     let bitmap = CreateCompatibleBitmap(hdc, rect.right.max(1), rect.bottom.max(1));
     let old_bitmap = SelectObject(memory, bitmap);
-    fill(memory, &rect, state.bar_color);
+    fill(memory, &rect, state.tray_color.current());
     paint_start(memory, state, &rect);
     paint_buttons(memory, state, &rect);
     paint_splitter(memory, state, &rect);

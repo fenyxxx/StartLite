@@ -53,6 +53,14 @@ impl TrayLayout {
         close_key(key);
     }
 
+    pub fn desired_width(stored: i32, natural: i32) -> i32 {
+        if stored > 0 {
+            stored
+        } else {
+            natural.max(1)
+        }
+    }
+
     pub fn clamp(width: i32, screen: i32, natural: i32) -> i32 {
         let natural = natural.max(1);
         let min = 240.min(natural).max(180);
@@ -97,5 +105,18 @@ fn open_key(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<H
 fn close_key(key: HKEY) {
     unsafe {
         let _ = RegCloseKey(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrayLayout;
+
+    #[test]
+    fn stored_width_does_not_follow_a_wider_tray() {
+        assert_eq!(TrayLayout::desired_width(456, 744), 456);
+        let place = TrayLayout::place(1920, 1176, TrayLayout::desired_width(456, 744));
+        assert_eq!(place.tray_width, 456);
+        assert_eq!(place.bar_width, 1176);
     }
 }
