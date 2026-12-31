@@ -26,11 +26,22 @@ impl TrayColor {
         let Some(sampled) = sampled else {
             return false;
         };
-        if sampled == self.current {
+        if !Self::usable(sampled) || sampled == self.current {
             return false;
         }
         self.current = sampled;
         true
+    }
+
+    pub fn usable(color: u32) -> bool {
+        let red = color & 0xFF;
+        let green = (color >> 8) & 0xFF;
+        let blue = (color >> 16) & 0xFF;
+        red.max(green).max(blue) >= 16
+    }
+
+    pub fn current_usable(&self) -> bool {
+        Self::usable(self.current)
     }
 
     pub fn sample() -> Option<u32> {
@@ -77,7 +88,7 @@ impl TrayColor {
             let _ = DeleteObject(bitmap);
             let _ = DeleteDC(memory);
             let _ = ReleaseDC(None, hdc);
-            median_color(&pixels)
+            median_color(&pixels).filter(|color| Self::usable(*color))
         }
     }
 
@@ -122,5 +133,14 @@ mod tests {
         assert!(color.adopt(Some(0x00F3DED5)));
         assert_eq!(color.current(), 0x00F3DED5);
         assert!(!color.adopt(Some(0x00F3DED5)));
+    }
+
+    #[test]
+    fn black_login_sample_is_rejected() {
+        let mut color = TrayColor::new(0x00F3F3F3);
+        assert!(!TrayColor::usable(0));
+        assert!(!color.adopt(Some(0)));
+        assert_eq!(color.current(), 0x00F3F3F3);
+        assert!(TrayColor::usable(0x00F3F3F3));
     }
 }

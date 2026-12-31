@@ -74,6 +74,7 @@ struct TaskbarState {
     start_held: bool,
     tip: HWND,
     tray_color: TrayColor,
+    color_retries: u8,
     preview: WindowPreview,
     preview_button: Option<usize>,
     tray_width: i32,
@@ -129,6 +130,7 @@ impl TaskbarWindow {
             start_held: false,
             tip: tip.hwnd(),
             tray_color: TrayColor::new(MenuTheme::system().background),
+            color_retries: 40,
             preview: WindowPreview::new(),
             preview_button: None,
             tray_width: TrayLayout::load().unwrap_or(0),
@@ -231,7 +233,7 @@ unsafe extern "system" fn taskbar_proc(
             paint(hwnd);
             LRESULT(0)
         }
-        0x0015 | 0x001A | 0x031A | 0x0320 => {
+        0x0015 | 0x001A | 0x007E | 0x0218 | 0x031A | 0x0320 => {
             refresh_bar_color(hwnd);
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
@@ -332,7 +334,10 @@ unsafe extern "system" fn taskbar_proc(
             match wparam.0 {
                 TIMER_CLOCK => {}
                 TIMER_APPS => refresh_buttons(hwnd),
-                TIMER_SHELL => fit_beside_tray(hwnd),
+                TIMER_SHELL => {
+                    fit_beside_tray(hwnd);
+                    retry_bar_color(hwnd);
+                }
                 TIMER_PREVIEW_SHOW => show_preview(hwnd),
                 TIMER_PREVIEW_HIDE => hide_preview_if_away(hwnd),
                 _ => {}
@@ -363,6 +368,19 @@ unsafe fn refresh_bar_color(hwnd: HWND) {
     if state.tray_color.adopt(TrayColor::sample()) {
         let _ = InvalidateRect(hwnd, None, false);
     }
+}
+
+unsafe fn retry_bar_color(hwnd: HWND) {
+    let Some(state) = state_mut(hwnd) else {
+        return;
+    };
+    if state.tray_color.current_usable() && state.color_retries == 0 {
+        return;
+    }
+    if state.color_retries > 0 {
+        state.color_retries -= 1;
+    }
+    refresh_bar_color(hwnd);
 }
 
 unsafe fn fit_beside_tray(hwnd: HWND) {

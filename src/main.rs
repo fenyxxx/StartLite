@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod battery_flyout;
 mod button_window;
 mod file_search;
+mod flyout_place;
 mod popup_place;
 mod preview_card;
 mod power_action;

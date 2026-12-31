@@ -10,11 +10,13 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SetForegroundWindow,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST,
-    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNORMAL, WH_MOUSE_LL, WM_APP,
+    CallNextHookEx, FindWindowW, PostMessageW, SetForegroundWindow, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT, SW_SHOWNORMAL, WH_MOUSE_LL, WM_APP,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
+
+use crate::battery_flyout::BatteryFlyout;
+use crate::flyout_place::FlyoutPlace;
 
 pub const WM_STARTLITE_TRAY_ICON: u32 = WM_APP + 80;
 
@@ -89,11 +91,20 @@ impl TraySystemIcons {
 
     pub fn open(kind: usize) {
         match kind {
-            ICON_NETWORK => open_target(w!("ms-availablenetworks:")),
-            ICON_VOLUME => open_volume(),
+            ICON_NETWORK => {
+                BatteryFlyout::hide();
+                close_volume_mixer();
+                open_target(w!("ms-availablenetworks:"));
+            }
+            ICON_VOLUME => {
+                BatteryFlyout::hide();
+                close_control_center();
+                open_volume();
+            }
             ICON_BATTERY => {
-                open_target(w!("ms-settings:batterysaver"));
-                focus_settings();
+                close_control_center();
+                close_volume_mixer();
+                BatteryFlyout::toggle();
             }
             _ => {}
         }
@@ -261,6 +272,7 @@ fn open_volume() {
         );
     }
     place_volume_mixer();
+    place_volume_mixer();
 }
 
 fn volume_mixer_path() -> String {
@@ -268,73 +280,44 @@ fn volume_mixer_path() -> String {
     format!("{root}\\System32\\SndVol.exe")
 }
 
-fn focus_settings() {
-    unsafe {
-        for _ in 0..12 {
-            if let Some(hwnd) = enum_settings_window() {
-                raise_window(hwnd);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-}
-
-unsafe fn enum_settings_window() -> Option<HWND> {
-    let mut found = HWND::default();
-    let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
-        Some(enum_settings_proc),
-        LPARAM(&mut found as *mut HWND as isize),
-    );
-    if found.0.is_null() {
-        None
-    } else {
-        Some(found)
-    }
-}
-
-unsafe extern "system" fn enum_settings_proc(
-    hwnd: HWND,
-    lparam: LPARAM,
-) -> windows::Win32::Foundation::BOOL {
-    let title = window_title(hwnd);
-    let settings = title == "Параметры" || title == "Settings";
-    if settings && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
-        let slot = &mut *(lparam.0 as *mut HWND);
-        *slot = hwnd;
-        return windows::Win32::Foundation::BOOL(0);
-    }
-    windows::Win32::Foundation::BOOL(1)
-}
-
 fn place_volume_mixer() {
     unsafe {
         let Some(hwnd) = find_volume_mixer() else {
             return;
         };
-        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok();
-        let notify = tray.and_then(|shell| FindWindowExW(shell, None, w!("TrayNotifyWnd"), None).ok());
-        let mut anchor = RECT::default();
-        if let Some(notify) = notify {
-            let _ = GetWindowRect(notify, &mut anchor);
-        }
-        let mut mixer = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut mixer);
-        let width = (mixer.right - mixer.left).max(1);
-        let height = (mixer.bottom - mixer.top).max(1);
-        let x = (anchor.right - width - 12).max(0);
-        let y = (anchor.top - height - 8).max(0);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        FlyoutPlace::move_bottom_right(hwnd);
         raise_window(hwnd);
+        FlyoutPlace::move_bottom_right(hwnd);
+    }
+}
+
+fn close_control_center() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("ControlCenterWindow"), None) {
+            if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+fn close_volume_mixer() {
+    unsafe {
+        if let Some(hwnd) = enum_volume_mixer() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -357,11 +340,11 @@ fn raise_window(hwnd: HWND) {
 
 fn find_volume_mixer() -> Option<HWND> {
     unsafe {
-        for _ in 0..8 {
+        for _ in 0..20 {
             if let Some(hwnd) = enum_volume_mixer() {
                 return Some(hwnd);
             }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         None
     }
